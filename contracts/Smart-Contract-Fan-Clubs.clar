@@ -1,8 +1,31 @@
-(define-non-fungible-token fan-club-nft uint)
+(define-constant ERR-NOT-AUTHORIZED u100)
+(define-constant ERR-CLUB-NOT-FOUND u101)
+(define-constant ERR-INSUFFICIENT-FUNDS u102)
+(define-constant ERR-CLUB-FULL u103)
+(define-constant ERR-ALREADY-MEMBER u104)
+(define-constant ERR-NOT-MEMBER u105)
+(define-constant ERR-PROPOSAL-NOT-FOUND u106)
+(define-constant ERR-VOTING-ENDED u107)
+(define-constant ERR-ALREADY-VOTED u108)
+(define-constant ERR-INVALID-PARAMETERS u109)
+
+(define-constant POINTS-JOIN-CLUB u50)
+(define-constant POINTS-VOTE u25)
+(define-constant POINTS-EARLY-ACCESS u100)
+(define-constant POINTS-DISCOUNT-COST u200)
+(define-constant POINTS-VOTING-BOOST-COST u500)
+(define-constant ERR-INSUFFICIENT-POINTS u110)
+(define-constant ERR-BOOST-ACTIVE u111)
+
+(define-data-var next-proposal-id uint u1)
+(define-data-var next-release-id uint u1)
 
 (define-data-var contract-owner principal tx-sender)
 (define-data-var next-token-id uint u1)
 (define-data-var club-creation-fee uint u1000000)
+
+(define-non-fungible-token fan-club-nft uint)
+
 
 (define-map clubs uint {
   artist: principal,
@@ -46,19 +69,7 @@
   executed: bool
 })
 
-(define-data-var next-proposal-id uint u1)
-(define-data-var next-release-id uint u1)
 
-(define-constant ERR-NOT-AUTHORIZED u100)
-(define-constant ERR-CLUB-NOT-FOUND u101)
-(define-constant ERR-INSUFFICIENT-FUNDS u102)
-(define-constant ERR-CLUB-FULL u103)
-(define-constant ERR-ALREADY-MEMBER u104)
-(define-constant ERR-NOT-MEMBER u105)
-(define-constant ERR-PROPOSAL-NOT-FOUND u106)
-(define-constant ERR-VOTING-ENDED u107)
-(define-constant ERR-ALREADY-VOTED u108)
-(define-constant ERR-INVALID-PARAMETERS u109)
 
 (define-public (create-club (name (string-ascii 50)) (description (string-ascii 200)) (max-supply uint) (price uint))
   (let ((club-id (var-get next-token-id)))
@@ -208,4 +219,134 @@
     (map-set clubs club-id (merge club {active: (not (get active club))}))
     (ok true)
   )
+)
+
+
+(define-map member-points principal uint)
+(define-map point-transactions {member: principal, tx-id: uint} {
+  points: uint,
+  action: (string-ascii 30),
+  timestamp: uint
+})
+(define-map member-boosts principal {
+  voting-boost: uint,
+  boost-expires: uint
+})
+
+(define-data-var next-tx-id uint u1)
+
+(define-private (award-points (member principal) (points uint) (action (string-ascii 30)))
+  (let ((current-points (default-to u0 (map-get? member-points member)))
+        (tx-id (var-get next-tx-id)))
+    (map-set member-points member (+ current-points points))
+    (map-set point-transactions {member: member, tx-id: tx-id} {
+      points: points,
+      action: action,
+      timestamp: stacks-block-height
+    })
+    (var-set next-tx-id (+ tx-id u1))
+    points
+  )
+)
+
+(define-public (join-club-with-points (club-id uint))
+  (let ((club (unwrap! (map-get? clubs club-id) (err ERR-CLUB-NOT-FOUND)))
+        (token-id (var-get next-token-id)))
+    (asserts! (get active club) (err ERR-CLUB-NOT-FOUND))
+    (asserts! (< (get current-supply club) (get max-supply club)) (err ERR-CLUB-FULL))
+    (asserts! (is-none (map-get? club-members {club-id: club-id, member: tx-sender})) (err ERR-ALREADY-MEMBER))
+    
+    (try! (stx-transfer? (get price club) tx-sender (get artist club)))
+    (try! (nft-mint? fan-club-nft token-id tx-sender))
+    
+    (map-set club-members {club-id: club-id, member: tx-sender} {
+      token-id: token-id,
+      joined-at: stacks-block-height,
+      voting-power: u1
+    })
+    
+    (map-set clubs club-id (merge club {current-supply: (+ (get current-supply club) u1)}))
+    (var-set next-token-id (+ token-id u1))
+    (award-points tx-sender POINTS-JOIN-CLUB "club-join")
+    (ok token-id)
+  )
+)
+
+(define-public (vote-with-points (proposal-id uint) (vote bool))
+  (let ((proposal (unwrap! (map-get? proposals proposal-id) (err ERR-PROPOSAL-NOT-FOUND)))
+        (member-data (unwrap! (map-get? club-members {club-id: (get club-id proposal), member: tx-sender}) (err ERR-NOT-MEMBER)))
+        (boost-data (map-get? member-boosts tx-sender)))
+    (asserts! (< stacks-block-height (get vote-end proposal)) (err ERR-VOTING-ENDED))
+    (asserts! (is-none (map-get? club-votes {proposal-id: proposal-id, voter: tx-sender})) (err ERR-ALREADY-VOTED))
+    
+    (let ((base-voting-power (get voting-power member-data))
+          (boost-power (if (and (is-some boost-data) 
+                               (< stacks-block-height (get boost-expires (unwrap-panic boost-data))))
+                         (get voting-boost (unwrap-panic boost-data))
+                         u0))
+          (total-voting-power (+ base-voting-power boost-power)))
+      
+      (map-set club-votes {proposal-id: proposal-id, voter: tx-sender} {
+        vote: vote,
+        voting-power: total-voting-power
+      })
+      
+      (map-set proposals proposal-id 
+        (if vote
+          (merge proposal {yes-votes: (+ (get yes-votes proposal) total-voting-power)})
+          (merge proposal {no-votes: (+ (get no-votes proposal) total-voting-power)})
+        )
+      )
+      (award-points tx-sender POINTS-VOTE "proposal-vote")
+      (ok true)
+    )
+  )
+)
+
+(define-public (redeem-club-discount (club-id uint))
+  (let ((member-points-balance (default-to u0 (map-get? member-points tx-sender)))
+        (club (unwrap! (map-get? clubs club-id) (err ERR-CLUB-NOT-FOUND)))
+        (discounted-price (/ (* (get price club) u80) u100)))
+    (asserts! (>= member-points-balance POINTS-DISCOUNT-COST) (err ERR-INSUFFICIENT-POINTS))
+    (asserts! (get active club) (err ERR-CLUB-NOT-FOUND))
+    (asserts! (< (get current-supply club) (get max-supply club)) (err ERR-CLUB-FULL))
+    (asserts! (is-none (map-get? club-members {club-id: club-id, member: tx-sender})) (err ERR-ALREADY-MEMBER))
+    
+    (map-set member-points tx-sender (- member-points-balance POINTS-DISCOUNT-COST))
+    (try! (stx-transfer? discounted-price tx-sender (get artist club)))
+    
+    (let ((token-id (var-get next-token-id)))
+      (try! (nft-mint? fan-club-nft token-id tx-sender))
+      (map-set club-members {club-id: club-id, member: tx-sender} {
+        token-id: token-id,
+        joined-at: stacks-block-height,
+        voting-power: u1
+      })
+      (map-set clubs club-id (merge club {current-supply: (+ (get current-supply club) u1)}))
+      (var-set next-token-id (+ token-id u1))
+      (ok token-id)
+    )
+  )
+)
+
+(define-public (redeem-voting-boost)
+  (let ((member-points-balance (default-to u0 (map-get? member-points tx-sender))))
+    (asserts! (>= member-points-balance POINTS-VOTING-BOOST-COST) (err ERR-INSUFFICIENT-POINTS))
+    (asserts! (is-none (map-get? member-boosts tx-sender)) (err ERR-BOOST-ACTIVE))
+    
+    (map-set member-points tx-sender (- member-points-balance POINTS-VOTING-BOOST-COST))
+    (map-set member-boosts tx-sender {
+      voting-boost: u2,
+      boost-expires: (+ stacks-block-height u1440)
+    })
+    (ok true)
+  )
+)
+
+(define-read-only (get-member-points (member principal))
+  (default-to u0 (map-get? member-points member))
+)
+
+(define-read-only (get-member-boost-status (member principal))
+  (map-get? member-boosts member)
 )
