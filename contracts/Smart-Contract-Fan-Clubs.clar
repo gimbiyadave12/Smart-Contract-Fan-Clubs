@@ -17,6 +17,13 @@
 (define-constant ERR-INSUFFICIENT-POINTS u110)
 (define-constant ERR-BOOST-ACTIVE u111)
 
+(define-constant MILESTONE-MEMBERSHIP-30 u30)
+(define-constant MILESTONE-MEMBERSHIP-90 u90)
+(define-constant MILESTONE-MEMBERSHIP-365 u365)
+(define-constant MILESTONE-VOTES-10 u10)
+(define-constant MILESTONE-VOTES-50 u50)
+(define-constant MILESTONE-CONTENT-25 u25)
+
 (define-data-var next-proposal-id uint u1)
 (define-data-var next-release-id uint u1)
 
@@ -349,4 +356,117 @@
 
 (define-read-only (get-member-boost-status (member principal))
   (map-get? member-boosts member)
+)
+
+
+(define-non-fungible-token milestone-badge uint)
+(define-data-var next-badge-id uint u1)
+
+(define-map member-milestones principal {
+  membership-days: uint,
+  votes-cast: uint,
+  content-accessed: uint,
+  last-milestone-check: uint,
+  milestone-level: uint,
+  bonus-voting-power: uint
+})
+
+(define-map milestone-badges uint {
+  recipient: principal,
+  milestone-type: (string-ascii 20),
+  milestone-level: uint,
+  awarded-at: uint
+})
+
+
+(define-public (check-and-award-milestones (member principal))
+  (let ((milestone-data (default-to {membership-days: u0, votes-cast: u0, content-accessed: u0, last-milestone-check: u0, milestone-level: u0, bonus-voting-power: u0} 
+                                   (map-get? member-milestones member))))
+    (let ((current-level (get milestone-level milestone-data))
+          (membership-days (get membership-days milestone-data))
+          (votes-cast (get votes-cast milestone-data))
+          (content-accessed (get content-accessed milestone-data)))
+      
+      (let ((new-level (calculate-milestone-level membership-days votes-cast content-accessed))
+            (bonus-power (calculate-bonus-voting-power membership-days votes-cast)))
+        
+        (if (> new-level current-level)
+          (begin
+            (try! (mint-milestone-badge member new-level))
+            (map-set member-milestones member (merge milestone-data {
+              milestone-level: new-level,
+              bonus-voting-power: bonus-power,
+              last-milestone-check: stacks-block-height
+            }))
+            (ok true))
+          (ok false))))))
+
+(define-private (calculate-milestone-level (membership-days uint) (votes-cast uint) (content-accessed uint))
+  (let ((membership-score (if (>= membership-days MILESTONE-MEMBERSHIP-365) u300
+                            (if (>= membership-days MILESTONE-MEMBERSHIP-90) u200
+                              (if (>= membership-days MILESTONE-MEMBERSHIP-30) u100 u0))))
+        (voting-score (if (>= votes-cast MILESTONE-VOTES-50) u200
+                        (if (>= votes-cast MILESTONE-VOTES-10) u100 u0)))
+        (content-score (if (>= content-accessed MILESTONE-CONTENT-25) u100 u0)))
+    (/ (+ membership-score voting-score content-score) u100)
+  )
+)
+
+(define-private (calculate-bonus-voting-power (membership-days uint) (votes-cast uint))
+  (let ((membership-bonus (if (>= membership-days MILESTONE-MEMBERSHIP-365) u3
+                            (if (>= membership-days MILESTONE-MEMBERSHIP-90) u2
+                              (if (>= membership-days MILESTONE-MEMBERSHIP-30) u1 u0))))
+        (voting-bonus (if (>= votes-cast MILESTONE-VOTES-50) u2
+                        (if (>= votes-cast MILESTONE-VOTES-10) u1 u0))))
+    (+ membership-bonus voting-bonus)
+  )
+)
+
+(define-private (mint-milestone-badge (recipient principal) (milestone-level uint))
+  (let ((badge-id (var-get next-badge-id)))
+    (try! (nft-mint? milestone-badge badge-id recipient))
+    (map-set milestone-badges badge-id {
+      recipient: recipient,
+      milestone-type: "achievement",
+      milestone-level: milestone-level,
+      awarded-at: stacks-block-height
+    })
+    (var-set next-badge-id (+ badge-id u1))
+    (ok badge-id)
+  )
+)
+
+(define-public (update-member-activity (member principal) (activity-type (string-ascii 15)))
+  (let ((milestone-data (default-to {membership-days: u0, votes-cast: u0, content-accessed: u0, last-milestone-check: u0, milestone-level: u0, bonus-voting-power: u0}
+                                   (map-get? member-milestones member))))
+    (let ((updated-data (if (is-eq activity-type "vote")
+                          (merge milestone-data {votes-cast: (+ (get votes-cast milestone-data) u1)})
+                          (if (is-eq activity-type "content")
+                            (merge milestone-data {content-accessed: (+ (get content-accessed milestone-data) u1)})
+                            milestone-data))))
+      (map-set member-milestones member updated-data)
+      (ok true)
+    )
+  )
+)
+
+(define-read-only (get-member-milestones (member principal))
+  (map-get? member-milestones member)
+)
+
+(define-read-only (get-milestone-badge-info (badge-id uint))
+  (map-get? milestone-badges badge-id)
+)
+
+(define-read-only (get-member-total-voting-power (club-id uint) (member principal))
+  (let ((member-data (map-get? club-members {club-id: club-id, member: member}))
+        (milestone-data (map-get? member-milestones member)))
+    (match member-data
+      some-member-info (let ((base-power (get voting-power some-member-info))
+                            (bonus-power (match milestone-data
+                                         some-milestone-info (get bonus-voting-power some-milestone-info)
+                                         u0)))
+                          (+ base-power bonus-power))
+      u0)
+  )
 )
