@@ -24,6 +24,11 @@
 (define-constant MILESTONE-VOTES-50 u50)
 (define-constant MILESTONE-CONTENT-25 u25)
 
+(define-constant REFERRAL-POINTS-REWARD u150)
+(define-constant REFERRAL-STX-PERCENTAGE u10)
+(define-constant ERR-INVALID-REFERRER u112)
+(define-constant ERR-SELF-REFERRAL u113)
+
 (define-data-var next-proposal-id uint u1)
 (define-data-var next-release-id uint u1)
 
@@ -469,4 +474,67 @@
                           (+ base-power bonus-power))
       u0)
   )
+)
+
+
+(define-map member-referrals principal {
+  total-referrals: uint,
+  total-earnings: uint,
+  referral-points-earned: uint
+})
+
+(define-map referral-relationships {club-id: uint, member: principal} principal)
+
+(define-public (join-club-with-referral (club-id uint) (referrer principal))
+  (let ((club (unwrap! (map-get? clubs club-id) (err ERR-CLUB-NOT-FOUND)))
+        (token-id (var-get next-token-id))
+        (referrer-membership (map-get? club-members {club-id: club-id, member: referrer})))
+    (asserts! (get active club) (err ERR-CLUB-NOT-FOUND))
+    (asserts! (< (get current-supply club) (get max-supply club)) (err ERR-CLUB-FULL))
+    (asserts! (is-none (map-get? club-members {club-id: club-id, member: tx-sender})) 
+              (err ERR-ALREADY-MEMBER))
+    (asserts! (not (is-eq tx-sender referrer)) (err ERR-SELF-REFERRAL))
+    (asserts! (is-some referrer-membership) (err ERR-INVALID-REFERRER))
+    
+    (let ((membership-price (get price club))
+          (referral-reward (/ (* membership-price REFERRAL-STX-PERCENTAGE) u100))
+          (artist-payment (- membership-price referral-reward)))
+      
+      (try! (stx-transfer? artist-payment tx-sender (get artist club)))
+      (try! (stx-transfer? referral-reward tx-sender referrer))
+      (try! (nft-mint? fan-club-nft token-id tx-sender))
+      
+      (map-set club-members {club-id: club-id, member: tx-sender} {
+        token-id: token-id,
+        joined-at: stacks-block-height,
+        voting-power: u1
+      })
+      
+      (map-set clubs club-id (merge club {current-supply: (+ (get current-supply club) u1)}))
+      (var-set next-token-id (+ token-id u1))
+      
+      (map-set referral-relationships {club-id: club-id, member: tx-sender} referrer)
+      
+      (let ((referrer-stats (default-to {total-referrals: u0, total-earnings: u0, 
+                                         referral-points-earned: u0} 
+                                        (map-get? member-referrals referrer))))
+        (map-set member-referrals referrer {
+          total-referrals: (+ (get total-referrals referrer-stats) u1),
+          total-earnings: (+ (get total-earnings referrer-stats) referral-reward),
+          referral-points-earned: (+ (get referral-points-earned referrer-stats) 
+                                    REFERRAL-POINTS-REWARD)
+        })
+        (award-points referrer REFERRAL-POINTS-REWARD "referral-bonus")
+      )
+      (ok token-id)
+    )
+  )
+)
+
+(define-read-only (get-referral-stats (member principal))
+  (map-get? member-referrals member)
+)
+
+(define-read-only (get-referrer (club-id uint) (member principal))
+  (map-get? referral-relationships {club-id: club-id, member: member})
 )
