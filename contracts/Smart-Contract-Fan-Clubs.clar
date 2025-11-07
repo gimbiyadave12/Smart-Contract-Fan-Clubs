@@ -29,6 +29,21 @@
 (define-constant ERR-INVALID-REFERRER u112)
 (define-constant ERR-SELF-REFERRAL u113)
 
+(define-constant ERR-NOT-TIER-ELIGIBLE u114)
+(define-constant ERR-TIER-CONTENT-LOCKED u115)
+
+(define-constant TIER-BRONZE-BLOCKS u4320)
+(define-constant TIER-SILVER-BLOCKS u12960)
+(define-constant TIER-GOLD-BLOCKS u25920)
+
+(define-constant TIER-BRONZE u1)
+(define-constant TIER-SILVER u2)
+(define-constant TIER-GOLD u3)
+
+(define-constant BRONZE-VOTING-MULTIPLIER u1)
+(define-constant SILVER-VOTING-MULTIPLIER u2)
+(define-constant GOLD-VOTING-MULTIPLIER u3)
+
 (define-data-var next-proposal-id uint u1)
 (define-data-var next-release-id uint u1)
 
@@ -538,3 +553,67 @@
 (define-read-only (get-referrer (club-id uint) (member principal))
   (map-get? referral-relationships {club-id: club-id, member: member})
 )
+
+
+(define-map member-tiers {club-id: uint, member: principal} {
+  current-tier: uint,
+  tier-upgraded-at: uint,
+  total-tier-points: uint
+})
+
+(define-map tier-exclusive-content uint {
+  release-id: uint,
+  minimum-tier: uint,
+  tier-bonus-points: uint
+})
+
+(define-private (calculate-tier-from-duration (blocks-elapsed uint))
+  (if (>= blocks-elapsed TIER-GOLD-BLOCKS)
+    TIER-GOLD
+    (if (>= blocks-elapsed TIER-SILVER-BLOCKS)
+      TIER-SILVER
+      (if (>= blocks-elapsed TIER-BRONZE-BLOCKS)
+        TIER-BRONZE
+        u0))))
+
+(define-private (get-tier-voting-multiplier (tier uint))
+  (if (is-eq tier TIER-GOLD)
+    GOLD-VOTING-MULTIPLIER
+    (if (is-eq tier TIER-SILVER)
+      SILVER-VOTING-MULTIPLIER
+      BRONZE-VOTING-MULTIPLIER)))
+
+(define-public (upgrade-membership-tier (club-id uint))
+  (let ((member-data (unwrap! (map-get? club-members {club-id: club-id, member: tx-sender}) 
+                              (err ERR-NOT-MEMBER)))
+        (blocks-elapsed (- stacks-block-height (get joined-at member-data)))
+        (calculated-tier (calculate-tier-from-duration blocks-elapsed))
+        (current-tier-data (map-get? member-tiers {club-id: club-id, member: tx-sender})))
+    (asserts! (> calculated-tier u0) (err ERR-NOT-TIER-ELIGIBLE))
+    (let ((existing-tier (match current-tier-data
+                           some-data (get current-tier some-data)
+                           u0))
+          (existing-points (match current-tier-data
+                             some-data (get total-tier-points some-data)
+                             u0)))
+      (asserts! (> calculated-tier existing-tier) (err ERR-NOT-TIER-ELIGIBLE))
+      (let ((tier-multiplier (get-tier-voting-multiplier calculated-tier))
+            (new-voting-power (* (get voting-power member-data) tier-multiplier)))
+        (map-set member-tiers {club-id: club-id, member: tx-sender} {
+          current-tier: calculated-tier,
+          tier-upgraded-at: stacks-block-height,
+          total-tier-points: (+ existing-points (* calculated-tier u100))
+        })
+        (map-set club-members {club-id: club-id, member: tx-sender}
+          (merge member-data {voting-power: new-voting-power}))
+        (ok calculated-tier)))))
+
+(define-read-only (get-member-tier (club-id uint) (member principal))
+  (default-to {current-tier: u0, tier-upgraded-at: u0, total-tier-points: u0}
+    (map-get? member-tiers {club-id: club-id, member: member})))
+
+(define-read-only (check-tier-eligibility (club-id uint) (member principal))
+  (match (map-get? club-members {club-id: club-id, member: member})
+    member-data (let ((blocks-elapsed (- stacks-block-height (get joined-at member-data))))
+                  (calculate-tier-from-duration blocks-elapsed))
+    u0))
